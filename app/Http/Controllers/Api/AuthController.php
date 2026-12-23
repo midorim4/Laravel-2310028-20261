@@ -65,9 +65,6 @@ class AuthController extends Controller
             ], 401);
         }
 
-        // Bersihkan token lama (opsional agar 1 perangkat tidak menumpuk banyak token)
-        $user->tokens()->delete();
-
         $token = $user->createToken('tokoirp-token')->plainTextToken;
 
         return response()->json([
