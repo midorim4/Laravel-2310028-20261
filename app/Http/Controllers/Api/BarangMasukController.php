@@ -10,6 +10,7 @@ use App\Models\StokProduk;
 use App\Models\Supplier;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 use RuntimeException;
 use Throwable;
 
@@ -34,6 +35,94 @@ class BarangMasukController extends Controller
         }
 
         return $prefix.str_pad((string) $nextSequence, 4, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Validasi input transaksi barang masuk (dipakai bersama oleh store & update).
+     */
+    private function validatePayload(Request $request, ?int $ignoreId = null): array
+    {
+        $noFakturUnique = Rule::unique('barang_masuk', 'no_faktur');
+        if ($ignoreId !== null) {
+            $noFakturUnique = $noFakturUnique->ignore($ignoreId);
+        }
+
+        return $request->validate([
+            'no_faktur' => ['required', 'string', 'max:50', $noFakturUnique],
+            'tanggal_masuk' => 'required|date_format:Y-m-d',
+            'supplier_id' => 'required|integer|exists:supplier,id',
+            'keterangan' => 'nullable|string',
+            'items' => 'required|array|min:1',
+            'items.*.produk_id' => 'required|integer|distinct|exists:produk,id',
+            'items.*.jumlah' => 'required|integer|min:1',
+            'items.*.harga_beli' => 'required|integer|min:0',
+        ], [
+            'no_faktur.required' => 'Nomor faktur wajib diisi.',
+            'no_faktur.unique' => 'Nomor faktur ini sudah tercatat sebelumnya.',
+            'tanggal_masuk.required' => 'Tanggal barang masuk wajib diisi.',
+            'tanggal_masuk.date_format' => 'Format tanggal harus YYYY-MM-DD.',
+            'supplier_id.required' => 'Supplier wajib dipilih.',
+            'supplier_id.exists' => 'Data supplier tidak ditemukan.',
+            'items.required' => 'Minimal harus ada 1 produk barang masuk.',
+            'items.min' => 'Minimal harus ada 1 produk barang masuk.',
+            'items.*.produk_id.required' => 'Produk pada rincian item wajib dipilih.',
+            'items.*.produk_id.distinct' => 'Terdapat produk yang dipilih lebih dari satu kali dalam satu faktur.',
+            'items.*.produk_id.exists' => 'Salah satu produk tidak ditemukan.',
+            'items.*.jumlah.required' => 'Jumlah barang masuk wajib diisi.',
+            'items.*.jumlah.min' => 'Jumlah barang masuk minimal 1.',
+            'items.*.harga_beli.required' => 'Harga beli wajib diisi.',
+            'items.*.harga_beli.min' => 'Harga beli tidak boleh bernilai negatif.',
+        ]);
+    }
+
+    /**
+     * Hitung ulang subtotal dan grand total di sisi server agar anti-manipulasi.
+     *
+     * @return array{total_item: int, total_harga: int, details: array<int, array{produk_id: int, jumlah: int, harga_beli: int, subtotal: int}>}
+     */
+    private function prepareItems(array $items): array
+    {
+        $totalItem = 0;
+        $totalHarga = 0;
+        $preparedDetails = [];
+
+        foreach ($items as $item) {
+            $jumlah = (int) $item['jumlah'];
+            $hargaBeli = (int) $item['harga_beli'];
+            $subtotal = $jumlah * $hargaBeli;
+
+            $totalItem += $jumlah;
+            $totalHarga += $subtotal;
+
+            $preparedDetails[] = [
+                'produk_id' => (int) $item['produk_id'],
+                'jumlah' => $jumlah,
+                'harga_beli' => $hargaBeli,
+                'subtotal' => $subtotal,
+            ];
+        }
+
+        // Urutkan berdasarkan produk_id untuk menghindari deadlock saat lock baris
+        usort($preparedDetails, fn ($a, $b) => $a['produk_id'] <=> $b['produk_id']);
+
+        return [
+            'total_item' => $totalItem,
+            'total_harga' => $totalHarga,
+            'details' => $preparedDetails,
+        ];
+    }
+
+    /**
+     * Muat relasi lengkap transaksi untuk respons detail/create/update.
+     */
+    private function loadTransaksiRelations(BarangMasuk $barangMasuk): BarangMasuk
+    {
+        return $barangMasuk->load([
+            'supplier:id,kode_supplier,nama_supplier,nama_kontak,no_hp,alamat',
+            'user:id,name',
+            'details.produk:id,kode_produk,nama_produk,satuan_id,harga_beli,gambar_produk',
+            'details.produk.satuan:id,nama_satuan',
+        ]);
     }
 
     // 1. Referensi Form: No. Faktur Otomatis, Daftar Supplier, & Daftar Produk + Stok
@@ -118,56 +207,12 @@ class BarangMasukController extends Controller
     // 3. Simpan Transaksi Barang Masuk Multi-Item + Tambah Stok + Auto-Update Harga Beli
     public function store(Request $request)
     {
-        $validated = $request->validate([
-            'no_faktur' => 'required|string|max:50|unique:barang_masuk,no_faktur',
-            'tanggal_masuk' => 'required|date_format:Y-m-d',
-            'supplier_id' => 'required|integer|exists:supplier,id',
-            'keterangan' => 'nullable|string',
-            'items' => 'required|array|min:1',
-            'items.*.produk_id' => 'required|integer|distinct|exists:produk,id',
-            'items.*.jumlah' => 'required|integer|min:1',
-            'items.*.harga_beli' => 'required|integer|min:0',
-        ], [
-            'no_faktur.required' => 'Nomor faktur wajib diisi.',
-            'no_faktur.unique' => 'Nomor faktur ini sudah tercatat sebelumnya.',
-            'tanggal_masuk.required' => 'Tanggal barang masuk wajib diisi.',
-            'tanggal_masuk.date_format' => 'Format tanggal harus YYYY-MM-DD.',
-            'supplier_id.required' => 'Supplier wajib dipilih.',
-            'supplier_id.exists' => 'Data supplier tidak ditemukan.',
-            'items.required' => 'Minimal harus ada 1 produk barang masuk.',
-            'items.min' => 'Minimal harus ada 1 produk barang masuk.',
-            'items.*.produk_id.required' => 'Produk pada rincian item wajib dipilih.',
-            'items.*.produk_id.distinct' => 'Terdapat produk yang dipilih lebih dari satu kali dalam satu faktur.',
-            'items.*.produk_id.exists' => 'Salah satu produk tidak ditemukan.',
-            'items.*.jumlah.required' => 'Jumlah barang masuk wajib diisi.',
-            'items.*.jumlah.min' => 'Jumlah barang masuk minimal 1.',
-            'items.*.harga_beli.required' => 'Harga beli wajib diisi.',
-            'items.*.harga_beli.min' => 'Harga beli tidak boleh bernilai negatif.',
-        ]);
+        $validated = $this->validatePayload($request);
 
         try {
             $result = DB::transaction(function () use ($validated, $request) {
-                $totalItem = 0;
-                $totalHarga = 0;
+                $prepared = $this->prepareItems($validated['items']);
                 $hargaDiperbarui = 0;
-                $preparedDetails = [];
-
-                // Hitung ulang subtotal & total di server agar akurat & anti-manipulasi
-                foreach ($validated['items'] as $item) {
-                    $jumlah = (int) $item['jumlah'];
-                    $hargaBeli = (int) $item['harga_beli'];
-                    $subtotal = $jumlah * $hargaBeli;
-
-                    $totalItem += $jumlah;
-                    $totalHarga += $subtotal;
-
-                    $preparedDetails[] = [
-                        'produk_id' => (int) $item['produk_id'],
-                        'jumlah' => $jumlah,
-                        'harga_beli' => $hargaBeli,
-                        'subtotal' => $subtotal,
-                    ];
-                }
 
                 // 1. Simpan Header Faktur
                 $barangMasuk = BarangMasuk::create([
@@ -175,18 +220,15 @@ class BarangMasukController extends Controller
                     'tanggal_masuk' => $validated['tanggal_masuk'],
                     'supplier_id' => (int) $validated['supplier_id'],
                     'user_id' => $request->user()->id,
-                    'total_item' => $totalItem,
-                    'total_harga' => $totalHarga,
+                    'total_item' => $prepared['total_item'],
+                    'total_harga' => $prepared['total_harga'],
                     'keterangan' => filled($validated['keterangan'] ?? null)
                         ? trim($validated['keterangan'])
                         : null,
                 ]);
 
-                // Urutkan berdasarkan produk_id untuk menghindari deadlock saat lock baris
-                usort($preparedDetails, fn ($a, $b) => $a['produk_id'] <=> $b['produk_id']);
-
                 // 2. Simpan Detail, Tambah Stok (lockForUpdate), & Update Harga Beli Otomatis
-                foreach ($preparedDetails as $detail) {
+                foreach ($prepared['details'] as $detail) {
                     DetailBarangMasuk::create([
                         'barang_masuk_id' => $barangMasuk->id,
                         'produk_id' => $detail['produk_id'],
@@ -195,7 +237,6 @@ class BarangMasukController extends Controller
                         'subtotal' => $detail['subtotal'],
                     ]);
 
-                    // Kunci baris master produk & perbarui harga_beli jika berbeda
                     $produk = Produk::whereKey($detail['produk_id'])
                         ->lockForUpdate()
                         ->firstOrFail();
@@ -205,7 +246,6 @@ class BarangMasukController extends Controller
                         $hargaDiperbarui++;
                     }
 
-                    // Kunci baris stok produk agar aman dari race condition
                     $stok = StokProduk::where('produk_id', $produk->id)
                         ->lockForUpdate()
                         ->first();
@@ -223,12 +263,7 @@ class BarangMasukController extends Controller
                 }
 
                 return [
-                    'transaksi' => $barangMasuk->load([
-                        'supplier:id,kode_supplier,nama_supplier,nama_kontak,no_hp',
-                        'user:id,name',
-                        'details.produk:id,kode_produk,nama_produk,satuan_id,harga_beli',
-                        'details.produk.satuan:id,nama_satuan',
-                    ]),
+                    'transaksi' => $this->loadTransaksiRelations($barangMasuk),
                     'harga_diperbarui' => $hargaDiperbarui,
                 ];
             });
@@ -254,20 +289,138 @@ class BarangMasukController extends Controller
     // 4. Detail Lengkap 1 Faktur Barang Masuk
     public function show(BarangMasuk $barangMasuk)
     {
-        $barangMasuk->load([
-            'supplier:id,kode_supplier,nama_supplier,nama_kontak,no_hp,alamat',
-            'user:id,name',
-            'details.produk:id,kode_produk,nama_produk,satuan_id,harga_beli,gambar_produk',
-            'details.produk.satuan:id,nama_satuan',
-        ]);
-
         return response()->json([
             'success' => true,
-            'data' => $barangMasuk,
+            'data' => $this->loadTransaksiRelations($barangMasuk),
         ], 200);
     }
 
-    // 5. Hapus / Batalkan Transaksi + Kembalikan Stok (Tolak jika stok akan menjadi minus)
+    // 5. Perbarui Transaksi Barang Masuk + Penyesuaian Delta Stok (Anti-Minus) + Auto-Update Harga Beli
+    public function update(Request $request, BarangMasuk $barangMasuk)
+    {
+        $validated = $this->validatePayload($request, $barangMasuk->id);
+
+        try {
+            $result = DB::transaction(function () use ($validated, $barangMasuk) {
+                $prepared = $this->prepareItems($validated['items']);
+                $hargaDiperbarui = 0;
+
+                // Ambil rincian lama sebelum diubah untuk menghitung selisih (delta) stok
+                $oldDetails = $barangMasuk->details()->get();
+                $oldQtyByProduct = [];
+                foreach ($oldDetails as $old) {
+                    $oldQtyByProduct[(int) $old->produk_id] = (int) $old->jumlah;
+                }
+
+                $newDetailByProduct = [];
+                foreach ($prepared['details'] as $detail) {
+                    $newDetailByProduct[$detail['produk_id']] = $detail;
+                }
+
+                // Gabungkan dan urutkan seluruh produk terdampak untuk mencegah deadlock
+                $allProdukIds = array_unique(array_merge(
+                    array_keys($oldQtyByProduct),
+                    array_keys($newDetailByProduct)
+                ));
+                sort($allProdukIds);
+
+                // Sesuaikan stok berdasarkan selisih (baru - lama) disertai lockForUpdate
+                foreach ($allProdukIds as $produkId) {
+                    $oldQty = $oldQtyByProduct[$produkId] ?? 0;
+                    $newQty = $newDetailByProduct[$produkId]['jumlah'] ?? 0;
+                    $delta = $newQty - $oldQty;
+
+                    $produk = Produk::whereKey($produkId)
+                        ->lockForUpdate()
+                        ->firstOrFail();
+
+                    $stok = StokProduk::where('produk_id', $produkId)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if ($delta < 0) {
+                        $pengurangan = abs($delta);
+                        $stokSaatIni = $stok ? (int) $stok->stok_sekarang : 0;
+
+                        if (! $stok || $stokSaatIni < $pengurangan) {
+                            throw new RuntimeException(
+                                "Perubahan ditolak! Stok produk \"{$produk->nama_produk}\" saat ini ({$stokSaatIni}) lebih kecil dari pengurangan jumlah ({$pengurangan})."
+                            );
+                        }
+
+                        $stok->decrement('stok_sekarang', $pengurangan);
+                    } elseif ($delta > 0) {
+                        if ($stok) {
+                            $stok->increment('stok_sekarang', $delta);
+                        } else {
+                            StokProduk::create([
+                                'produk_id' => $produkId,
+                                'stok_awal' => 0,
+                                'stok_sekarang' => $delta,
+                                'stok_minimum' => 5,
+                            ]);
+                        }
+                    }
+
+                    // Perbarui harga beli master jika produk ada di faktur baru dan harganya berubah
+                    if (isset($newDetailByProduct[$produkId])) {
+                        $hargaBaru = $newDetailByProduct[$produkId]['harga_beli'];
+                        if ((int) $produk->harga_beli !== $hargaBaru) {
+                            $produk->update(['harga_beli' => $hargaBaru]);
+                            $hargaDiperbarui++;
+                        }
+                    }
+                }
+
+                // Perbarui header faktur
+                $barangMasuk->update([
+                    'no_faktur' => strtoupper(trim($validated['no_faktur'])),
+                    'tanggal_masuk' => $validated['tanggal_masuk'],
+                    'supplier_id' => (int) $validated['supplier_id'],
+                    'total_item' => $prepared['total_item'],
+                    'total_harga' => $prepared['total_harga'],
+                    'keterangan' => filled($validated['keterangan'] ?? null)
+                        ? trim($validated['keterangan'])
+                        : null,
+                ]);
+
+                // Ganti baris rincian detail lama dengan yang baru
+                $barangMasuk->details()->delete();
+                foreach ($prepared['details'] as $detail) {
+                    DetailBarangMasuk::create([
+                        'barang_masuk_id' => $barangMasuk->id,
+                        'produk_id' => $detail['produk_id'],
+                        'jumlah' => $detail['jumlah'],
+                        'harga_beli' => $detail['harga_beli'],
+                        'subtotal' => $detail['subtotal'],
+                    ]);
+                }
+
+                return [
+                    'transaksi' => $this->loadTransaksiRelations($barangMasuk->fresh()),
+                    'harga_diperbarui' => $hargaDiperbarui,
+                ];
+            });
+
+            $pesan = 'Transaksi barang masuk berhasil diperbarui dan stok telah disesuaikan.';
+            if ($result['harga_diperbarui'] > 0) {
+                $pesan .= " ({$result['harga_diperbarui']} harga beli produk otomatis diperbarui.)";
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => $pesan,
+                'data' => $result['transaksi'],
+            ], 200);
+        } catch (Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage() ?: 'Gagal memperbarui transaksi barang masuk.',
+            ], 422);
+        }
+    }
+
+    // 6. Hapus / Batalkan Transaksi + Kembalikan Stok (Tolak jika stok akan menjadi minus)
     public function destroy(BarangMasuk $barangMasuk)
     {
         try {
